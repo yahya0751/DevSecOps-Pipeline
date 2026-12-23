@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {"driver": {
+      "name": "actionlint",
+      "version": {{ getVersion | json }},
+      "informationUri": "https://github.com/rhysd/actionlint",
+      "rules": [{{ range $i, $k := allKinds }}{{ if $i }},{{ end }}
+        {"id": {{ json $k.Name }}, "shortDescription": {"text": {{ json $k.Description }}}}{{ end }}
+      ]
+    }},
+    "results": [{{ range $i, $e := . }}{{ if $i }},{{ end }}
+      {
+        "ruleId": {{ json $e.Kind }},
+        "level": "error",
+        "message": {"text": {{ json $e.Message }}},
+        "locations": [{"physicalLocation": {
+          "artifactLocation": {"uri": {{ json $e.Filepath }}},
+          "region": {"startLine": {{ $e.Line }}, "startColumn": {{ $e.Column }}}
+        }}]
+      }{{ end }}
+    ]
+  }]
+}
