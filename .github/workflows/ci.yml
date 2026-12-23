@@ -30,3 +30,238 @@ jobs:
       - name: Smoke test the app
         run: |
           python -c "from app import app; r = app.test_client().get('/health'); assert r.status_code == 200, r.status_code; print('Health check passed:', r.get_json())"
+
+  # Report-only: findings do not fail this job, but a scanner error does.
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks (checksum verified)
+        env:
+          VERSION: "8.30.1"
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Scan for secrets
+        run: |
+          "$RUNNER_TEMP/gitleaks" git . --redact --verbose --no-banner --exit-code 0 \
+            --report-format sarif --report-path gitleaks.sarif
+
+      - name: Upload the SARIF report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-sarif
+          path: gitleaks.sarif
+          if-no-files-found: error
+
+  # Report-only: without --error, Semgrep exits 0 when it has findings.
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: pip install semgrep==1.190.0
+
+      - name: Scan the code
+        run: |
+          semgrep scan --metrics=off \
+            --config p/python --config p/flask --config p/security-audit --config p/secrets \
+            --sarif-output=semgrep.sarif .
+
+      - name: Upload the SARIF report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-sarif
+          path: semgrep.sarif
+          if-no-files-found: error
+
+  # Report-only: Trivy exits 0 when it has findings.
+  trivy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (checksum verified)
+        env:
+          VERSION: "0.77.0"
+          SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-64bit.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+
+      - name: Scan dependencies and IaC files
+        run: |
+          "$RUNNER_TEMP/trivy" fs . --scanners vuln,misconfig --format json --output trivy.json
+          "$RUNNER_TEMP/trivy" convert --format sarif --output trivy.sarif trivy.json
+          "$RUNNER_TEMP/trivy" convert --scanners vuln,misconfig --format table trivy.json
+
+      - name: Upload the SARIF report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-sarif
+          path: trivy.sarif
+          if-no-files-found: error
+
+  # Report-only: exit code 1 means findings; 2 and 3 are real errors and fail the job.
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint (checksum verified)
+        env:
+          VERSION: "1.7.12"
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+
+      # The runner's own shellcheck and pyflakes are not pinned, so they are switched off.
+      - name: Lint the workflow files
+        run: |
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= || [ $? -eq 1 ]
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= \
+            -format "$(cat .github/actionlint-sarif.tmpl)" > actionlint.sarif || [ $? -eq 1 ]
+          jq -r '"actionlint findings: \(.runs[0].results | length)"' actionlint.sarif
+
+      - name: Upload the SARIF report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: actionlint-sarif
+          path: actionlint.sarif
+          if-no-files-found: error
+
+  # Report-only: --no-exit-codes hides findings from the exit code, but not tool errors.
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install zizmor
+        run: pip install zizmor==1.33.1
+
+      # The read-only token lets zizmor look up known-vulnerable actions and fake commits.
+      - name: Scan the workflow files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zizmor --no-exit-codes .
+          zizmor --no-exit-codes --format sarif . > zizmor.sarif
+
+      - name: Upload the SARIF report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zizmor-sarif
+          path: zizmor.sarif
+          if-no-files-found: error
+
+  # Report-only: with -I, ZAP exits 0 on warnings, so any other exit code is a real error.
+  zap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Start the app on localhost
+        run: |
+          pip install -r requirements.txt
+          python app.py > "$RUNNER_TEMP/app.log" 2>&1 &
+          curl -sSf --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:5000/health
+
+      - name: List the app's routes for ZAP
+        run: |
+          mkdir zap && chmod 777 zap
+          cp scripts/zap_hooks.py zap/
+          python -c "from app import app; print(*sorted(r.rule for r in app.url_map.iter_rules() if 'GET' in r.methods and not r.arguments), sep='\n')" | tee zap/urls.txt
+
+      # -m and -T limit the spider and the total wait; -silent stops unpinned add-on updates.
+      - name: Run the ZAP baseline scan
+        env:
+          IMAGE: zaproxy/zap-stable:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+        run: |
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" "$IMAGE" \
+            zap-baseline.py -t http://127.0.0.1:5000 -m 1 -T 5 -I -z "-silent" \
+            --hook=/zap/wrk/zap_hooks.py -J zap.json -r zap.html
+
+      - name: Check that the scan really finished
+        run: |
+          curl -sSf http://127.0.0.1:5000/health
+          test -s zap/zap.html
+          jq -e '.site | length > 0' zap/zap.json
+          jq -e '.runs | length > 0' zap/zap.sarif.json
+
+      - name: Show the app log if something failed
+        if: failure()
+        run: cat "$RUNNER_TEMP/app.log"
+
+      - name: Upload the reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-reports
+          path: |
+            zap/zap.sarif.json
+            zap/zap.json
+            zap/zap.html
+          if-no-files-found: error
