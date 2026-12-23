@@ -17,6 +17,7 @@ There are 32 cases: 8 CWE types, each with 2 vulnerable cases and 2 safe look-al
 
 How results are counted:
 
+- A case counts as caught only if the report is about **that case's weakness**. A report about something else in the same folder does not count.
 - A `flag` case that is not reported is a **false negative**.
 - Any report inside a `safe` folder is a **false positive**.
 - A scanner that reports a vulnerable case marked `clean` for it has found a real problem, so this is not a false positive.
